@@ -4,6 +4,8 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENV_FILE="$ROOT_DIR/.env"
 ENV_EXAMPLE="$ROOT_DIR/.env.example"
+LETSENCRYPT_DIR="$ROOT_DIR/data/letsencrypt"
+LETSENCRYPT_LIB_DIR="$ROOT_DIR/data/certbot-lib"
 
 log() {
   printf '[vpn-pack] %s\n' "$*"
@@ -76,6 +78,13 @@ ensure_secret() {
   fi
 }
 
+is_enabled() {
+  case "${1:-}" in
+    1|yes|true|on|enabled) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 normalize_xui_path() {
   local path
 
@@ -86,6 +95,11 @@ normalize_xui_path() {
     *) path="/$path" ;;
   esac
   set_env_value XUI_INIT_WEB_BASE_PATH "$path"
+}
+
+is_ip_address() {
+  local value="$1"
+  [[ "$value" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$value" == *:* ]]
 }
 
 install_docker_packages() {
@@ -128,6 +142,52 @@ detect_server_host() {
   fi
 }
 
+ensure_letsencrypt_certificate() {
+  local host email staging_args email_args cert_file
+
+  if ! is_enabled "$(env_value LETSENCRYPT_ENABLE)"; then
+    return
+  fi
+
+  host="$(env_value SERVER_HOST)"
+  [[ -n "$host" ]] || fail "LETSENCRYPT_ENABLE=1 requires SERVER_HOST to be set to a DNS name"
+  if is_ip_address "$host"; then
+    fail "Let's Encrypt requires a DNS name, not an IP address: $host"
+  fi
+
+  cert_file="$LETSENCRYPT_DIR/live/$host/fullchain.pem"
+  install -d -m 700 "$LETSENCRYPT_DIR" "$LETSENCRYPT_LIB_DIR"
+
+  email="$(env_value LETSENCRYPT_EMAIL)"
+  if [[ -n "$email" ]]; then
+    email_args=(-m "$email")
+  else
+    email_args=(--register-unsafely-without-email)
+  fi
+
+  staging_args=()
+  if is_enabled "$(env_value LETSENCRYPT_STAGING)"; then
+    staging_args=(--staging)
+  fi
+
+  if [[ -s "$cert_file" ]]; then
+    log "Renewing Let's Encrypt certificate for $host if needed"
+    docker run --rm --network host \
+      -v "$LETSENCRYPT_DIR:/etc/letsencrypt" \
+      -v "$LETSENCRYPT_LIB_DIR:/var/lib/letsencrypt" \
+      certbot/certbot renew --standalone --non-interactive "${staging_args[@]}"
+  else
+    log "Issuing Let's Encrypt certificate for $host"
+    docker run --rm --network host \
+      -v "$LETSENCRYPT_DIR:/etc/letsencrypt" \
+      -v "$LETSENCRYPT_LIB_DIR:/var/lib/letsencrypt" \
+      certbot/certbot certonly --standalone --non-interactive --agree-tos \
+      "${email_args[@]}" "${staging_args[@]}" -d "$host"
+  fi
+
+  [[ -s "$cert_file" ]] || fail "certificate was not created: $cert_file"
+}
+
 urlencode() {
   local input="$1"
   local length="${#input}"
@@ -159,16 +219,24 @@ wait_for_xui() {
 }
 
 apply_xui_credentials() {
-  local username password port web_base_path
+  local username password port web_base_path host cert_file key_file cert_args
 
   username="$(env_value XUI_USERNAME)"
   password="$(env_value XUI_PASSWORD)"
   port="$(env_value XUI_PORT)"
   web_base_path="$(env_value XUI_INIT_WEB_BASE_PATH)"
+  host="$(env_value SERVER_HOST)"
 
   log "Applying 3x-ui panel credentials"
   if ! wait_for_xui; then
     fail "3x-ui container did not become ready"
+  fi
+
+  cert_args=()
+  if is_enabled "$(env_value LETSENCRYPT_ENABLE)"; then
+    cert_file="/etc/letsencrypt/live/$host/fullchain.pem"
+    key_file="/etc/letsencrypt/live/$host/privkey.pem"
+    cert_args=(-webCert "$cert_file" -webCertKey "$key_file")
   fi
 
   docker exec vpn-pack-3x-ui /app/x-ui setting \
@@ -176,12 +244,52 @@ apply_xui_credentials() {
     -password "$password" \
     -port "$port" \
     -webBasePath "$web_base_path" \
+    "${cert_args[@]}" \
     -resetTwoFactor=true >/dev/null
 
   docker restart vpn-pack-3x-ui >/dev/null
   if ! wait_for_xui; then
     fail "3x-ui container did not become ready after restart"
   fi
+}
+
+compose_project_name() {
+  local name
+
+  name="$(env_value COMPOSE_PROJECT_NAME)"
+  if [[ -z "$name" ]]; then
+    name="vpn-pack"
+  fi
+  printf '%s' "$name"
+}
+
+xui_volume_name() {
+  printf '%s_xui-db' "$(compose_project_name)"
+}
+
+apply_xui_domain() {
+  local host domain volume
+
+  host="$(env_value SERVER_HOST)"
+  domain="$(env_value XUI_WEB_DOMAIN)"
+  if [[ -z "$domain" && -n "$host" ]]; then
+    if ! is_ip_address "$host"; then
+      domain="$host"
+    fi
+  fi
+
+  [[ -n "$domain" ]] || return
+
+  volume="$(xui_volume_name)"
+  log "Setting 3x-ui webDomain to $domain"
+  docker run --rm -v "$volume:/db" python:3-alpine python -c \
+    'import sqlite3, sys
+domain = sys.argv[1]
+db = sqlite3.connect("/db/x-ui.db")
+db.execute("delete from settings where key = ?", ("webDomain",))
+db.execute("insert into settings (key, value) values (?, ?)", ("webDomain", domain))
+db.commit()
+db.close()' "$domain"
 }
 
 result_file_path() {
@@ -201,7 +309,7 @@ result_file_path() {
 write_result_file() {
   local host result_file mtproxy_secret mtproxy_port xui_port xui_path xui_user xui_password
   local squid_user squid_password squid_port dante_user dante_password dante_port
-  local squid_url dante_url
+  local squid_url dante_url xui_scheme cert_status xui_domain
 
   host="$(detect_server_host)"
   [[ -n "$host" ]] || fail "could not detect server address; set SERVER_HOST in .env"
@@ -219,6 +327,18 @@ write_result_file() {
   dante_user="$(env_value DANTE_USER)"
   dante_password="$(env_value DANTE_PASSWORD)"
   dante_port="$(env_value DANTE_PORT)"
+  xui_domain="$(env_value XUI_WEB_DOMAIN)"
+  if [[ -z "$xui_domain" && -n "$host" ]]; then
+    if ! is_ip_address "$host"; then
+      xui_domain="$host"
+    fi
+  fi
+  xui_scheme="http"
+  cert_status="disabled"
+  if is_enabled "$(env_value LETSENCRYPT_ENABLE)"; then
+    xui_scheme="https"
+    cert_status="enabled"
+  fi
 
   squid_url="http://$(urlencode "$squid_user"):$(urlencode "$squid_password")@$host:$squid_port"
   dante_url="socks5://$(urlencode "$dante_user"):$(urlencode "$dante_password")@$host:$dante_port"
@@ -233,9 +353,11 @@ tg://proxy?server=$host&port=$mtproxy_port&secret=$mtproxy_secret
 https://t.me/proxy?server=$host&port=$mtproxy_port&secret=$mtproxy_secret
 
 3x-ui admin panel:
-URL: http://$host:$xui_port$xui_path
+URL: $xui_scheme://$host:$xui_port$xui_path
 Username: $xui_user
 Password: $xui_password
+TLS: $cert_status
+Domain: $xui_domain
 
 HTTP proxy:
 $squid_url
@@ -260,11 +382,14 @@ main() {
   ensure_secret XUI_USERNAME username
   ensure_secret XUI_PASSWORD password
   normalize_xui_path
+  ensure_letsencrypt_certificate
 
   log "Building and starting Docker services"
   compose up -d --build
 
   apply_xui_credentials
+  apply_xui_domain
+  docker restart vpn-pack-3x-ui >/dev/null
   write_result_file
 
   log "Docker services are running"

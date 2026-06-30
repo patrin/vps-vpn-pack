@@ -34,6 +34,7 @@ services:
       - xui-db:/etc/x-ui
       - xui-cert:/root/cert
       - xui-logs:/var/log/x-ui
+      - ./data/letsencrypt:/etc/letsencrypt:ro
     restart: unless-stopped
     tty: true
 

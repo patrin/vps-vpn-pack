@@ -2,5 +2,6 @@
 vpn-pack.env
 .env
 vpn-pack-result.txt
+data/
 *.bak
 *.tmp

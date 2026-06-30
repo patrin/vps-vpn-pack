@@ -41,10 +41,14 @@ Important values:
 ```bash
 SERVER_HOST=
 RESULT_FILE=vpn-pack-result.txt
+LETSENCRYPT_ENABLE=0
+LETSENCRYPT_EMAIL=
+LETSENCRYPT_STAGING=0
 MTPROXY_PORT=443
 XUI_PORT=2053
 XUI_USERNAME=
 XUI_PASSWORD=
+XUI_WEB_DOMAIN=
 SQUID_PORT=3128
 SQUID_USER=proxy
 SQUID_PASSWORD=
@@ -60,6 +64,35 @@ If `SQUID_PASSWORD`, `DANTE_PASSWORD`, `MTPROXY_SECRET`,
 
 `SERVER_HOST` can be a public IP or domain. If it is empty, the installer tries
 to detect the public IP and saves it to `.env`.
+
+## Let's Encrypt
+
+To enable HTTPS for the 3x-ui admin panel:
+
+1. Point an `A`/`AAAA` DNS record to the VPS.
+2. Set these values in `.env`:
+
+```bash
+SERVER_HOST=vpn.example.com
+LETSENCRYPT_ENABLE=1
+LETSENCRYPT_EMAIL=you@example.com
+```
+
+3. Run:
+
+```bash
+sudo ./install.sh
+```
+
+The installer uses the official Certbot Docker image with HTTP-01 standalone
+validation, so port `80/tcp` must be reachable from the internet and not used by
+another service during issuance. The certificate is stored under
+`./data/letsencrypt`, mounted into 3x-ui, and applied to the panel through
+3x-ui's `webCert`/`webCertKey` settings.
+
+When `XUI_WEB_DOMAIN` is empty, the installer sets 3x-ui `webDomain` to
+`SERVER_HOST`. Set `XUI_WEB_DOMAIN` explicitly if the panel should validate a
+different host.
 
 ## Result File
 
