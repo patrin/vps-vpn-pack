@@ -34,6 +34,19 @@ random_username() {
   printf 'xui_%s' "$(random_hex 4)"
 }
 
+random_port() {
+  local raw port
+
+  raw="$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')"
+  port=$((20000 + raw % 40000))
+  printf '%s' "$port"
+}
+
+random_named_path() {
+  local prefix="$1"
+  printf '/%s-%s/' "$prefix" "$(random_hex 6)"
+}
+
 ensure_env_file() {
   if [[ ! -f "$ENV_FILE" ]]; then
     cp "$ENV_EXAMPLE" "$ENV_FILE"
@@ -71,10 +84,27 @@ ensure_secret() {
       password) value="$(random_password)" ;;
       path) value="/$(random_hex 8)" ;;
       username) value="$(random_username)" ;;
+      port) value="$(random_port)" ;;
+      subpath) value="$(random_named_path sub)" ;;
+      jsonpath) value="$(random_named_path json)" ;;
+      clashpath) value="$(random_named_path clash)" ;;
       *) fail "unknown secret generator: $generator" ;;
     esac
     set_env_value "$key" "$value"
     log "Generated $key"
+  fi
+}
+
+ensure_non_default_value() {
+  local key="$1"
+  local default_value="$2"
+  local generator="$3"
+  local value
+
+  value="$(env_value "$key")"
+  if [[ -z "$value" || "$value" == "$default_value" ]]; then
+    set_env_value "$key" ""
+    ensure_secret "$key" "$generator"
   fi
 }
 
@@ -86,15 +116,21 @@ is_enabled() {
 }
 
 normalize_xui_path() {
-  local path
+  local key path
 
-  path="$(env_value XUI_INIT_WEB_BASE_PATH)"
-  [[ -n "$path" ]] || return
-  case "$path" in
-    /*) ;;
-    *) path="/$path" ;;
-  esac
-  set_env_value XUI_INIT_WEB_BASE_PATH "$path"
+  for key in XUI_INIT_WEB_BASE_PATH XUI_SUB_PATH XUI_SUB_JSON_PATH XUI_SUB_CLASH_PATH; do
+    path="$(env_value "$key")"
+    [[ -n "$path" ]] || continue
+    case "$path" in
+      /*) ;;
+      *) path="/$path" ;;
+    esac
+    case "$path" in
+      */) ;;
+      *) path="$path/" ;;
+    esac
+    set_env_value "$key" "$path"
+  done
 }
 
 is_ip_address() {
@@ -268,7 +304,7 @@ xui_volume_name() {
 }
 
 apply_xui_domain() {
-  local host domain volume
+  local host domain volume sub_path sub_json_path sub_clash_path
 
   host="$(env_value SERVER_HOST)"
   domain="$(env_value XUI_WEB_DOMAIN)"
@@ -278,18 +314,33 @@ apply_xui_domain() {
     fi
   fi
 
-  [[ -n "$domain" ]] || return
-
   volume="$(xui_volume_name)"
-  log "Setting 3x-ui webDomain to $domain"
+  sub_path="$(env_value XUI_SUB_PATH)"
+  sub_json_path="$(env_value XUI_SUB_JSON_PATH)"
+  sub_clash_path="$(env_value XUI_SUB_CLASH_PATH)"
+
+  if [[ -z "$domain" && -z "$sub_path" && -z "$sub_json_path" && -z "$sub_clash_path" ]]; then
+    return
+  fi
+
+  log "Setting 3x-ui security-sensitive paths and domain"
   docker run --rm -v "$volume:/db" python:3-alpine python -c \
     'import sqlite3, sys
-domain = sys.argv[1]
+domain, sub_path, sub_json_path, sub_clash_path = sys.argv[1:5]
 db = sqlite3.connect("/db/x-ui.db")
-db.execute("delete from settings where key = ?", ("webDomain",))
-db.execute("insert into settings (key, value) values (?, ?)", ("webDomain", domain))
+values = {
+    "webDomain": domain,
+    "subPath": sub_path,
+    "subJsonPath": sub_json_path,
+    "subClashPath": sub_clash_path,
+}
+for key, value in values.items():
+    if not value:
+        continue
+    db.execute("delete from settings where key = ?", (key,))
+    db.execute("insert into settings (key, value) values (?, ?)", (key, value))
 db.commit()
-db.close()' "$domain"
+db.close()' "$domain" "$sub_path" "$sub_json_path" "$sub_clash_path"
 }
 
 result_file_path() {
@@ -309,7 +360,7 @@ result_file_path() {
 write_result_file() {
   local host result_file mtproxy_secret mtproxy_port xui_port xui_path xui_user xui_password
   local squid_user squid_password squid_port dante_user dante_password dante_port
-  local squid_url dante_url xui_scheme cert_status xui_domain
+  local squid_url dante_url xui_scheme cert_status xui_domain xui_sub_path xui_sub_json_path xui_sub_clash_path
 
   host="$(detect_server_host)"
   [[ -n "$host" ]] || fail "could not detect server address; set SERVER_HOST in .env"
@@ -327,6 +378,9 @@ write_result_file() {
   dante_user="$(env_value DANTE_USER)"
   dante_password="$(env_value DANTE_PASSWORD)"
   dante_port="$(env_value DANTE_PORT)"
+  xui_sub_path="$(env_value XUI_SUB_PATH)"
+  xui_sub_json_path="$(env_value XUI_SUB_JSON_PATH)"
+  xui_sub_clash_path="$(env_value XUI_SUB_CLASH_PATH)"
   xui_domain="$(env_value XUI_WEB_DOMAIN)"
   if [[ -z "$xui_domain" && -n "$host" ]]; then
     if ! is_ip_address "$host"; then
@@ -358,6 +412,9 @@ Username: $xui_user
 Password: $xui_password
 TLS: $cert_status
 Domain: $xui_domain
+Subscription path: $xui_sub_path
+Subscription JSON path: $xui_sub_json_path
+Subscription Clash path: $xui_sub_clash_path
 
 HTTP proxy:
 $squid_url
@@ -378,9 +435,13 @@ main() {
   ensure_secret MTPROXY_SECRET hex16
   ensure_secret SQUID_PASSWORD password
   ensure_secret DANTE_PASSWORD password
+  ensure_non_default_value XUI_PORT 2053 port
   ensure_secret XUI_INIT_WEB_BASE_PATH path
   ensure_secret XUI_USERNAME username
   ensure_secret XUI_PASSWORD password
+  ensure_non_default_value XUI_SUB_PATH /sub/ subpath
+  ensure_non_default_value XUI_SUB_JSON_PATH /json/ jsonpath
+  ensure_non_default_value XUI_SUB_CLASH_PATH /clash/ clashpath
   normalize_xui_path
   ensure_letsencrypt_certificate
 

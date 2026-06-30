@@ -45,10 +45,13 @@ LETSENCRYPT_ENABLE=0
 LETSENCRYPT_EMAIL=
 LETSENCRYPT_STAGING=0
 MTPROXY_PORT=443
-XUI_PORT=2053
+XUI_PORT=
 XUI_USERNAME=
 XUI_PASSWORD=
 XUI_WEB_DOMAIN=
+XUI_SUB_PATH=
+XUI_SUB_JSON_PATH=
+XUI_SUB_CLASH_PATH=
 SQUID_PORT=3128
 SQUID_USER=proxy
 SQUID_PASSWORD=
@@ -58,9 +61,17 @@ DANTE_PASSWORD=
 DANTE_EXTERNAL_INTERFACE=
 ```
 
-If `SQUID_PASSWORD`, `DANTE_PASSWORD`, `MTPROXY_SECRET`,
-`XUI_INIT_WEB_BASE_PATH`, `XUI_USERNAME`, or `XUI_PASSWORD` is empty,
-`install.sh` generates it.
+If `SQUID_PASSWORD`, `DANTE_PASSWORD`, `MTPROXY_SECRET`, `XUI_PORT`,
+`XUI_INIT_WEB_BASE_PATH`, `XUI_USERNAME`, `XUI_PASSWORD`, `XUI_SUB_PATH`,
+`XUI_SUB_JSON_PATH`, or `XUI_SUB_CLASH_PATH` is empty, `install.sh` generates
+it.
+
+To avoid 3x-ui security warnings, `install.sh` also replaces known defaults:
+
+- `XUI_PORT=2053`
+- `XUI_SUB_PATH=/sub/`
+- `XUI_SUB_JSON_PATH=/json/`
+- `XUI_SUB_CLASH_PATH=/clash/`
 
 `SERVER_HOST` can be a public IP or domain. If it is empty, the installer tries
 to detect the public IP and saves it to `.env`.
