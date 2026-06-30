@@ -1,0 +1,6 @@
+.DS_Store
+vpn-pack.env
+.env
+vpn-pack-result.txt
+*.bak
+*.tmp
